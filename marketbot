@@ -1,0 +1,525 @@
+# ============================================================
+#  Настройки бота
+# ============================================================
+BOT_TOKEN = "8927837373:AAFL2WJmbEp4xd59GKqTR6o-Bc-NAyWBT8k"   # токен от @BotFather
+ADMIN_ID = 8574462092           # ваш Telegram ID (число)
+
+# ============================================================
+#  Импорты
+# ============================================================
+import asyncio
+import logging
+import sqlite3
+from datetime import datetime
+
+from aiogram import Bot, Dispatcher, F
+from aiogram.client.default import DefaultBotProperties
+from aiogram.filters import CommandStart, Command
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.types import (
+    Message,
+    CallbackQuery,
+    InlineKeyboardMarkup,
+    InlineKeyboardButton,
+)
+
+# Логирование
+logging.basicConfig(level=logging.INFO)
+
+# Имя файла базы данных
+DB_PATH = "shop.db"
+
+# Создаём бота и диспетчер
+bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode="HTML"))
+dp = Dispatcher()
+
+
+# ============================================================
+#  Тестовый каталог товаров
+#  Структура: категория -> {название: {описание, цена}}
+# ============================================================
+CATALOG = {
+    "Кофе": {
+        "Арабика Эфиопия": {
+            "description": "Насыщенный вкус с нотками ягод и цветов. 250 г.",
+            "price": 890,
+        },
+        "Арабика Колумбия": {
+            "description": "Сбалансированный вкус с карамельными нотками. 250 г.",
+            "price": 790,
+        },
+        "Робуста Индия": {
+            "description": "Крепкий и бодрящий, идеален для эспрессо. 250 г.",
+            "price": 650,
+        },
+    },
+    "Чай": {
+        "Зелёный Сенча": {
+            "description": "Классический японский зелёный чай. 100 г.",
+            "price": 490,
+        },
+        "Чёрный Эрл Грей": {
+            "description": "Чёрный чай с бергамотом. 100 г.",
+            "price": 450,
+        },
+    },
+}
+
+# Уникальные ID товаров: "категория::название" -> удобно для callback_data
+# Для простоты используем строковый ID вида "cat_idx:prod_idx"
+PRODUCTS = {}  # product_id -> {"name", "description", "price", "category"}
+CATEGORIES = list(CATALOG.keys())
+
+for cat_idx, (category, items) in enumerate(CATALOG.items()):
+    for prod_idx, (name, info) in enumerate(items.items()):
+        pid = f"{cat_idx}:{prod_idx}"
+        PRODUCTS[pid] = {
+            "name": name,
+            "description": info["description"],
+            "price": info["price"],
+            "category": category,
+        }
+
+
+# ============================================================
+#  Работа с базой данных SQLite
+# ============================================================
+def init_db() -> None:
+    """Создаёт таблицы cart и orders, если их ещё нет."""
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+
+    # Корзина: уникальная пара (user_id, product_id)
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS cart (
+            user_id    INTEGER NOT NULL,
+            product_id TEXT    NOT NULL,
+            quantity   INTEGER NOT NULL DEFAULT 1,
+            PRIMARY KEY (user_id, product_id)
+        )
+        """
+    )
+
+    # Оформленные заказы
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS orders (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id     INTEGER NOT NULL,
+            username    TEXT,
+            items       TEXT NOT NULL,   -- состав заказа в виде текста
+            total       INTEGER NOT NULL,
+            comment     TEXT,
+            created_at  TEXT NOT NULL
+        )
+        """
+    )
+
+    conn.commit()
+    conn.close()
+
+
+# ---------- Корзина ----------
+def cart_add(user_id: int, product_id: str) -> None:
+    """Добавляет товар в корзину или увеличивает количество."""
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute(
+        "SELECT quantity FROM cart WHERE user_id = ? AND product_id = ?",
+        (user_id, product_id),
+    )
+    row = cur.fetchone()
+    if row:
+        cur.execute(
+            "UPDATE cart SET quantity = quantity + 1 WHERE user_id = ? AND product_id = ?",
+            (user_id, product_id),
+        )
+    else:
+        cur.execute(
+            "INSERT INTO cart (user_id, product_id, quantity) VALUES (?, ?, 1)",
+            (user_id, product_id),
+        )
+    conn.commit()
+    conn.close()
+
+
+def cart_get(user_id: int) -> list[tuple[str, int]]:
+    """Возвращает список (product_id, quantity) для пользователя."""
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute(
+        "SELECT product_id, quantity FROM cart WHERE user_id = ?",
+        (user_id,),
+    )
+    rows = cur.fetchall()
+    conn.close()
+    return rows
+
+
+def cart_clear(user_id: int) -> None:
+    """Очищает корзину пользователя."""
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute("DELETE FROM cart WHERE user_id = ?", (user_id,))
+    conn.commit()
+    conn.close()
+
+
+def cart_total(user_id: int) -> int:
+    """Считает общую сумму корзины."""
+    total = 0
+    for pid, qty in cart_get(user_id):
+        if pid in PRODUCTS:
+            total += PRODUCTS[pid]["price"] * qty
+    return total
+
+
+# ---------- Заказы ----------
+def order_save(
+    user_id: int,
+    username: str | None,
+    items_text: str,
+    total: int,
+    comment: str,
+) -> None:
+    """Сохраняет оформленный заказ."""
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute(
+        """
+        INSERT INTO orders (user_id, username, items, total, comment, created_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        (
+            user_id,
+            username,
+            items_text,
+            total,
+            comment,
+            datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        ),
+    )
+    conn.commit()
+    conn.close()
+
+
+def get_stats() -> tuple[int, int]:
+    """Возвращает (количество заказов, общая выручка)."""
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute("SELECT COUNT(*), COALESCE(SUM(total), 0) FROM orders")
+    count, revenue = cur.fetchone()
+    conn.close()
+    return count, revenue
+
+
+# ============================================================
+#  Машина состояний (FSM)
+# ============================================================
+class Order(StatesGroup):
+    comment = State()   # Шаг оформления: адрес доставки / комментарий
+
+
+# ============================================================
+#  Клавиатуры
+# ============================================================
+# Главное меню
+main_menu_kb = InlineKeyboardMarkup(
+    inline_keyboard=[
+        [InlineKeyboardButton(text="🛍 Каталог", callback_data="catalog")],
+        [InlineKeyboardButton(text="🛒 Корзина", callback_data="cart")],
+    ]
+)
+
+
+def categories_kb() -> InlineKeyboardMarkup:
+    """Кнопки категорий."""
+    rows = [
+        [InlineKeyboardButton(text=cat, callback_data=f"cat:{idx}")]
+        for idx, cat in enumerate(CATEGORIES)
+    ]
+    rows.append([InlineKeyboardButton(text="🔙 В меню", callback_data="menu")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def products_kb(cat_idx: int) -> InlineKeyboardMarkup:
+    """Кнопки товаров выбранной категории."""
+    category = CATEGORIES[cat_idx]
+    items = list(CATALOG[category].keys())
+    rows = [
+        [
+            InlineKeyboardButton(
+                text=f"{name} — {CATALOG[category][name]['price']} ₽",
+                callback_data=f"prod:{cat_idx}:{prod_idx}",
+            )
+        ]
+        for prod_idx, name in enumerate(items)
+    ]
+    rows.append([InlineKeyboardButton(text="🔙 К категориям", callback_data="catalog")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def product_card_kb(cat_idx: int, prod_idx: int) -> InlineKeyboardMarkup:
+    """Кнопки карточки товара."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="➕ В корзину", callback_data=f"add:{cat_idx}:{prod_idx}"
+                )
+            ],
+            [InlineKeyboardButton(text="🔙 Назад", callback_data=f"cat:{cat_idx}")],
+        ]
+    )
+
+
+def cart_kb() -> InlineKeyboardMarkup:
+    """Кнопки корзины."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="✅ Оформить заказ", callback_data="checkout")],
+            [InlineKeyboardButton(text="🗑 Очистить корзину", callback_data="cart_clear")],
+            [InlineKeyboardButton(text="🔙 В меню", callback_data="menu")],
+        ]
+    )
+
+
+# ============================================================
+#  Хэндлер /start
+# ============================================================
+@dp.message(CommandStart())
+async def cmd_start(message: Message, state: FSMContext):
+    await state.clear()
+    await message.answer(
+        f"👋 Здравствуйте, {message.from_user.first_name}!\n\n"
+        "Добро пожаловать в наш магазин. Выберите раздел:",
+        reply_markup=main_menu_kb,
+    )
+
+
+# ============================================================
+#  Команда /stats (только для админа)
+# ============================================================
+@dp.message(Command("stats"))
+async def cmd_stats(message: Message):
+    if message.from_user.id != ADMIN_ID:
+        await message.answer("⛔ Команда доступна только администратору.")
+        return
+
+    count, revenue = get_stats()
+    await message.answer(
+        "📊 <b>Статистика магазина</b>\n\n"
+        f"📦 <b>Заказов:</b> {count}\n"
+        f"💰 <b>Общая выручка:</b> {revenue} ₽"
+    )
+
+
+# ============================================================
+#  Навигация: меню / каталог / категории / товары
+# ============================================================
+@dp.callback_query(F.data == "menu")
+async def show_menu(callback: CallbackQuery):
+    await callback.message.edit_text(
+        "Главное меню. Выберите раздел:",
+        reply_markup=main_menu_kb,
+    )
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "catalog")
+async def show_catalog(callback: CallbackQuery):
+    await callback.message.edit_text(
+        "🛍 <b>Каталог</b>\n\nВыберите категорию:",
+        reply_markup=categories_kb(),
+    )
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("cat:"))
+async def show_category(callback: CallbackQuery):
+    cat_idx = int(callback.data.split(":")[1])
+    category = CATEGORIES[cat_idx]
+    await callback.message.edit_text(
+        f"🛍 <b>{category}</b>\n\nВыберите товар:",
+        reply_markup=products_kb(cat_idx),
+    )
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("prod:"))
+async def show_product(callback: CallbackQuery):
+    _, cat_idx, prod_idx = callback.data.split(":")
+    cat_idx, prod_idx = int(cat_idx), int(prod_idx)
+    pid = f"{cat_idx}:{prod_idx}"
+    product = PRODUCTS[pid]
+
+    text = (
+        f"<b>{product['name']}</b>\n\n"
+        f"{product['description']}\n\n"
+        f"💰 <b>Цена:</b> {product['price']} ₽"
+    )
+    await callback.message.edit_text(
+        text,
+        reply_markup=product_card_kb(cat_idx, prod_idx),
+    )
+    await callback.answer()
+
+
+# ============================================================
+#  Добавление в корзину
+# ============================================================
+@dp.callback_query(F.data.startswith("add:"))
+async def add_to_cart(callback: CallbackQuery):
+    _, cat_idx, prod_idx = callback.data.split(":")
+    pid = f"{cat_idx}:{prod_idx}"
+    product = PRODUCTS[pid]
+
+    cart_add(callback.from_user.id, pid)
+
+    await callback.answer(f"✅ «{product['name']}» добавлен в корзину", show_alert=False)
+
+
+# ============================================================
+#  Корзина
+# ============================================================
+def build_cart_text(user_id: int) -> str:
+    """Формирует текст корзины для пользователя."""
+    items = cart_get(user_id)
+    if not items:
+        return "🛒 Ваша корзина пуста."
+
+    lines = ["🛒 <b>Ваша корзина:</b>\n"]
+    total = 0
+    for pid, qty in items:
+        product = PRODUCTS.get(pid)
+        if not product:
+            continue
+        subtotal = product["price"] * qty
+        total += subtotal
+        lines.append(
+            f"• <b>{product['name']}</b> — {product['price']} ₽ × {qty} = {subtotal} ₽"
+        )
+    lines.append(f"\n💰 <b>Итого:</b> {total} ₽")
+    return "\n".join(lines)
+
+
+@dp.callback_query(F.data == "cart")
+async def show_cart(callback: CallbackQuery):
+    text = build_cart_text(callback.from_user.id)
+    if "пуста" in text:
+        await callback.message.edit_text(text, reply_markup=main_menu_kb)
+    else:
+        await callback.message.edit_text(text, reply_markup=cart_kb())
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "cart_clear")
+async def clear_cart(callback: CallbackQuery):
+    cart_clear(callback.from_user.id)
+    await callback.message.edit_text(
+        "🗑 Корзина очищена.",
+        reply_markup=main_menu_kb,
+    )
+    await callback.answer()
+
+
+# ============================================================
+#  Оформление заказа (FSM)
+# ============================================================
+@dp.callback_query(F.data == "checkout")
+async def checkout_start(callback: CallbackQuery, state: FSMContext):
+    # Нельзя оформить пустую корзину
+    if not cart_get(callback.from_user.id):
+        await callback.answer("Корзина пуста!", show_alert=True)
+        return
+
+    await state.set_state(Order.comment)
+    await callback.message.edit_text(
+        "📝 Напишите адрес доставки или комментарий к заказу:"
+    )
+    await callback.answer()
+
+
+@dp.message(Order.comment)
+async def checkout_finish(message: Message, state: FSMContext):
+    user_id = message.from_user.id
+    comment = message.text.strip()
+
+    # Собираем состав заказа
+    items = cart_get(user_id)
+    if not items:
+        await state.clear()
+        await message.answer("Корзина пуста, заказ не оформлен.")
+        return
+
+    lines = []
+    total = 0
+    for pid, qty in items:
+        product = PRODUCTS.get(pid)
+        if not product:
+            continue
+        subtotal = product["price"] * qty
+        total += subtotal
+        lines.append(f"• {product['name']} × {qty} = {subtotal} ₽")
+    items_text = "\n".join(lines)
+
+    # Сохраняем заказ в БД
+    order_save(
+        user_id=user_id,
+        username=message.from_user.username,
+        items_text=items_text,
+        total=total,
+        comment=comment,
+    )
+
+    # Ссылка на профиль покупателя
+    if message.from_user.username:
+        profile_link = f"@{message.from_user.username}"
+    else:
+        profile_link = f'<a href="tg://user?id={user_id}">Профиль покупателя</a>'
+
+    # Отправляем заказ админу
+    admin_text = (
+        "🔔 <b>Новый заказ!</b>\n\n"
+        f"📦 <b>Состав:</b>\n{items_text}\n\n"
+        f"💰 <b>Сумма:</b> {total} ₽\n"
+        f"📝 <b>Комментарий:</b> {comment}\n"
+        f"🔗 <b>Покупатель:</b> {profile_link}\n"
+        f"🆔 <b>ID:</b> <code>{user_id}</code>"
+    )
+
+    try:
+        await bot.send_message(ADMIN_ID, admin_text)
+    except Exception as e:
+        logging.error(f"Не удалось отправить заказ админу: {e}")
+
+    # Очищаем корзину и сбрасываем состояние
+    cart_clear(user_id)
+    await state.clear()
+
+    await message.answer(
+        "✅ Заказ оформлен! Мы свяжемся с вами для уточнения деталей.",
+        reply_markup=main_menu_kb,
+    )
+
+
+# ============================================================
+#  Запуск бота
+# ============================================================
+async def main():
+    init_db()
+    await bot.delete_webhook(drop_pending_updates=True)
+    await dp.start_polling(bot)
+
+
+# Запуск для Google Colab (в ячейке можно просто вызвать: await main())
+await main()
+
+# ------------------------------------------------------------
+# Для локального ПК раскомментируйте блок ниже и закомментируйте
+# строку "await main()" выше:
+# ------------------------------------------------------------
+# if __name__ == "__main__":
+#     asyncio.run(main())
